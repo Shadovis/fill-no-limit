@@ -1,0 +1,111 @@
+name: Build CommandLimits levipack
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write source files
+        run: |
+          cat > Mod.cpp <<'EOF'
+          // Command Limits for MCBE 26.71 arm64: removes the /fill 32768 block limit.
+          // World and chunk safety checks are deliberately left in place.
+          #include <cstdio>
+          #include <string>
+
+          #include <pl/Mod.hpp>
+          #include <pl/memory/Patch.hpp>
+          #include <pl/memory/Signature.hpp>
+
+          namespace {
+
+          // Bytes around the /fill size check, unique in the 26.71 libminecraftpe.so.
+          constexpr const char *kFillCheck =
+              "7F AC 00 71 A8 81 08 AA CE 05 00 11 EA 6B 00 F9 CA 8A 40 B9 CE 39 0F 1B "
+              "E8 63 00 F9 E9 CB 00 B9 DA 39 0B 1B 0B 00 80 12 40 A1 4B 7A 5B 11 9F 1A "
+              "5F 23 40 71 6D 07 00 54";
+          constexpr uintptr_t kBranchOffset = 0x34; // b.le <size is ok>
+          constexpr const char *kBranchAlways = "3B 00 00 14"; // b <size is ok>
+          constexpr const char *kPatch = "cmdlimit.fill";
+
+          class CmdLimitMod {
+          public:
+            static CmdLimitMod &instance() {
+              static CmdLimitMod mod;
+              return mod;
+            }
+            CmdLimitMod() : mSelf(*ll::mod::NativeMod::current()) {}
+
+            bool load() { return true; }
+
+            bool enable() {
+              const uintptr_t at = pl::memory::resolveSignature(kFillCheck, "libminecraftpe.so");
+              if (!at) {
+                report("signature not found: this is not the expected 26.71 build, nothing changed");
+                return true;
+              }
+              const bool ok = pl::memory::writeBytes(at + kBranchOffset, kBranchAlways, kPatch);
+              report(ok ? "/fill limit removed" : "patch failed, nothing changed");
+              return true;
+            }
+
+            bool disable() {
+              pl::memory::revertPatch(kPatch);
+              return true;
+            }
+
+            bool unload() { return true; }
+
+          private:
+            void report(const std::string &text) {
+              mSelf.getLogger().info("{}", text);
+              const auto path = mSelf.getModDir() / "cmdlimit_diag.log";
+              if (FILE *f = std::fopen(path.c_str(), "w")) {
+                std::fprintf(f, "%s\n", text.c_str());
+                std::fclose(f);
+              }
+            }
+            ll::mod::NativeMod &mSelf;
+          };
+
+          } // namespace
+
+          PL_REGISTER_MOD(CmdLimitMod, CmdLimitMod::instance())
+          EOF
+          cat > CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(cmdlimit LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          include(FetchContent)
+          FetchContent_Declare(preloader_android
+              GIT_REPOSITORY https://github.com/LiteLDev/preloader-android.git
+              GIT_TAG cc08b40a31471d3e2dedb267f5f17b28da2b0604)
+          FetchContent_MakeAvailable(preloader_android)
+          add_library(cmdlimit SHARED Mod.cpp)
+          target_link_libraries(cmdlimit PRIVATE preloader log)
+          EOF
+          cat > manifest.json <<'EOF'
+          {
+            "type": "preload-native",
+            "name": "Command Limits",
+            "author": "Shadovis",
+            "version": "0.1.0",
+            "entry": "libcmdlimit.so",
+            "minecraft_versions": ["26.71", "26.71.*", "1.26.71", "1.26.71.*"]
+          }
+          EOF
+      - name: Build and package
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" >/dev/null
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/28.2.13676358/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --target cmdlimit
+          mkdir pack
+          cp manifest.json "$(find build -name libcmdlimit.so)" pack/
+          (cd pack && zip -r ../CommandLimits_0.1.0.levipack .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CommandLimits-levipack
+          path: CommandLimits_0.1.0.levipack
